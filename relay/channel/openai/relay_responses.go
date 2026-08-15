@@ -131,6 +131,11 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				imageCounter.Commit(info)
 				imageCommitted = true
 			}
+			// Responses uses response.completed/response.done as its terminal
+			// event and does not require a trailing [DONE] sentinel. Mark the
+			// stream complete after forwarding the event so a client closing
+			// immediately afterwards is not mislabeled as client_gone.
+			sr.Done()
 		case "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
 			if !imageCommitted {
 				imageCounter.Reset()

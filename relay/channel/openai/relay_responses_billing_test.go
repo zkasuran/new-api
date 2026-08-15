@@ -2,16 +2,19 @@ package openai
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -244,6 +247,97 @@ func TestOaiResponsesStreamHandlerDeduplicatesCompletedImageOutput(t *testing.T)
 	)
 
 	assert.Equal(t, 1, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolImageGeneration].CallCount)
+}
+
+func TestOaiResponsesStreamHandlerCompletedEventIsTerminalWithoutDoneSentinel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		constant.StreamingTimeout = oldTimeout
+	})
+
+	recorder := httptest.NewRecorder()
+	w := &completedEventBlockingWriter{
+		ResponseWriter:  recorder,
+		terminalWritten: make(chan struct{}),
+		releaseWrite:    make(chan struct{}),
+	}
+	c, _ := gin.CreateTestContext(w)
+	requestContext, cancelRequest := context.WithCancel(context.Background())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(requestContext)
+	c.Set(common.RequestIdKey, "responses-terminal-event-test")
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gpt-5.1",
+		DisablePing:     true,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "gpt-5.1",
+		},
+	}
+	pipeReader, pipeWriter := io.Pipe()
+	t.Cleanup(func() {
+		_ = pipeWriter.Close()
+	})
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       pipeReader,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+	}
+
+	type handlerResult struct {
+		usage  *dto.Usage
+		apiErr *types.NewAPIError
+	}
+	resultCh := make(chan handlerResult, 1)
+	go func() {
+		usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		resultCh <- handlerResult{usage: usage, apiErr: apiErr}
+	}()
+	_, err := io.WriteString(pipeWriter, `data: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}`+"\n\n")
+	require.NoError(t, err)
+	select {
+	case <-w.terminalWritten:
+	case <-time.After(5 * time.Second):
+		t.Fatal("response.completed was not forwarded")
+	}
+	cancelRequest()
+	close(w.releaseWrite)
+
+	var result handlerResult
+	select {
+	case result = <-resultCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream handler did not return after client cancellation")
+	}
+	require.Nil(t, result.apiErr)
+	usage := result.usage
+	require.NotNil(t, usage)
+	assert.Equal(t, 2, usage.PromptTokens)
+	assert.Equal(t, 3, usage.CompletionTokens)
+	require.NotNil(t, info.StreamStatus)
+	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+	assert.True(t, info.StreamStatus.IsNormalEnd())
+	assert.Contains(t, recorder.Body.String(), `"type":"response.completed"`)
+}
+
+type completedEventBlockingWriter struct {
+	http.ResponseWriter
+	terminalWritten chan struct{}
+	releaseWrite    chan struct{}
+}
+
+func (w *completedEventBlockingWriter) Write(data []byte) (int, error) {
+	if bytes.Contains(data, []byte(`"type":"response.completed"`)) {
+		close(w.terminalWritten)
+		<-w.releaseWrite
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+func (w *completedEventBlockingWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }
 
 func TestOaiResponsesStreamHandlerDiscardsImageOutputOnIncomplete(t *testing.T) {
